@@ -5,10 +5,13 @@ import logging
 import logging.config
 import logging.handlers
 import sys
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from queue import Queue
 from types import TracebackType
+
+from app_log_json.hive import HiveDailyFileHandler
 
 
 def setup_logging(config: Path | str | dict[str, object] | None = None) -> None:
@@ -61,11 +64,18 @@ def _ensure_file_handler_dirs(config: dict[str, object]) -> None:
     for handler in handlers.values():
         if not isinstance(handler, dict):
             continue
-        if handler.get("class") != "logging.handlers.RotatingFileHandler":
+        if handler.get("class") == "logging.handlers.RotatingFileHandler":
+            filename = handler.get("filename")
+            if isinstance(filename, str):
+                Path(filename).parent.mkdir(parents=True, exist_ok=True)
             continue
-        filename = handler.get("filename")
-        if isinstance(filename, str):
-            Path(filename).parent.mkdir(parents=True, exist_ok=True)
+        callable_cls = handler.get("()")
+        if callable_cls is HiveDailyFileHandler or (
+            isinstance(callable_cls, str) and callable_cls == "app_log_json.HiveDailyFileHandler"
+        ):
+            base_dir = handler.get("base_dir")
+            if isinstance(base_dir, str | Path):
+                Path(base_dir).mkdir(parents=True, exist_ok=True)
 
 
 class _RawQueueHandler(logging.handlers.QueueHandler):
@@ -80,31 +90,33 @@ class _RawQueueHandler(logging.handlers.QueueHandler):
 
 
 _listener: logging.handlers.QueueListener | None = None
+_listener_lock = threading.Lock()
 
 
 def _install_queue_listener() -> None:
     global _listener
-    root = logging.getLogger()
-    handlers = root.handlers
-    if len(handlers) == 1 and isinstance(handlers[0], logging.handlers.QueueHandler):
-        return
+    with _listener_lock:
+        root = logging.getLogger()
+        handlers = root.handlers
+        if len(handlers) == 1 and isinstance(handlers[0], logging.handlers.QueueHandler):
+            return
 
-    # dictConfig() has already swapped root.handlers, so the guard above cannot
-    # see a previous run; retire its listener here or its thread outlives us.
-    if _listener is not None:
-        _listener.stop()
-        atexit.unregister(_listener.stop)
+        # dictConfig() has already swapped root.handlers, so the guard above cannot
+        # see a previous run; retire its listener here or its thread outlives us.
+        if _listener is not None:
+            _listener.stop()
+            atexit.unregister(_listener.stop)
 
-    real_handlers = list(handlers)
-    queue: Queue[logging.LogRecord] = Queue()
-    queue_handler = _RawQueueHandler(queue)
-    root.handlers = [queue_handler]
+        real_handlers = list(handlers)
+        queue: Queue[logging.LogRecord] = Queue()
+        queue_handler = _RawQueueHandler(queue)
+        root.handlers = [queue_handler]
 
-    listener = logging.handlers.QueueListener(queue, *real_handlers, respect_handler_level=True)
-    queue_handler.listener = listener  # mirrors stdlib dictConfig's convention (3.12+)
-    listener.start()
-    atexit.register(listener.stop)
-    _listener = listener
+        listener = logging.handlers.QueueListener(queue, *real_handlers, respect_handler_level=True)
+        queue_handler.listener = listener  # mirrors stdlib dictConfig's convention (3.12+)
+        listener.start()
+        atexit.register(listener.stop)
+        _listener = listener
 
 
 CRASH_RECORD_ATTR = "_crash_report"
