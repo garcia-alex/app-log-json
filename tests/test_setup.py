@@ -2,6 +2,8 @@ import datetime as dt
 import json
 import logging
 import logging.handlers
+import os
+import subprocess
 import sys
 import threading
 from collections.abc import Iterator
@@ -224,6 +226,83 @@ def test_unhandled_exception_is_logged_as_critical(tmp_path: Path) -> None:
     critical = next(p for p in payloads if p["level"] == "CRITICAL")
     assert critical["message"] == "Unhandled exception"
     assert "ValueError: boom" in critical["exc_info"]
+
+
+def test_reconfiguration_drains_pending_records_before_closing_handlers(tmp_path: Path) -> None:
+    path = tmp_path / "old.log"
+    config: dict[str, object] = {
+        "version": 1,
+        "handlers": {
+            "file": {"class": "logging.FileHandler", "filename": str(path), "mode": "w"},
+        },
+        "root": {"level": "INFO", "handlers": ["file"]},
+    }
+    setup_logging(config)
+    queue_handler = logging.getLogger().handlers[0]
+    assert isinstance(queue_handler, logging.handlers.QueueHandler)
+    assert queue_handler.listener is not None
+    handler = queue_handler.listener.handlers[0]
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingFilter(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            entered.set()
+            return release.wait(5)
+
+    handler.addFilter(BlockingFilter())
+    logging.info("pending")
+    assert entered.wait(5)
+    reconfigure = threading.Thread(target=setup_logging)
+    reconfigure.start()
+    release.set()
+    reconfigure.join(5)
+    assert not reconfigure.is_alive()
+    assert path.read_text().splitlines() == ["pending"]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="fork is not available")
+def test_forked_child_must_configure_logging_before_use() -> None:
+    script = """
+import logging, os
+from app_log_json import setup_logging
+setup_logging()
+pid = os.fork()
+if pid == 0:
+    try:
+        logging.warning('child')
+    except RuntimeError as exc:
+        os._exit(0 if 'setup_logging()' in str(exc) else 2)
+    os._exit(1)
+_, status = os.waitpid(pid, 0)
+raise SystemExit(os.waitstatus_to_exitcode(status))
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, timeout=10)
+    assert result.returncode == 0, result.stderr.decode()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="fork is not available")
+def test_forked_child_can_configure_and_write_its_own_log(tmp_path: Path) -> None:
+    script = """
+import logging, os, sys
+from pathlib import Path
+from app_log_json import build_config, setup_logging
+setup_logging()
+pid = os.fork()
+if pid == 0:
+    setup_logging(build_config('child', log_dir=Path(sys.argv[1])))
+    logging.warning('from child')
+    logging.getLogger().handlers[0].listener.stop()
+    os._exit(0)
+_, status = os.waitpid(pid, 0)
+raise SystemExit(os.waitstatus_to_exitcode(status))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)], capture_output=True, timeout=10
+    )
+    assert result.returncode == 0, result.stderr.decode()
+    log_file = _hive_path(tmp_path, "child.log.jsonl")
+    assert json.loads(log_file.read_text())["message"] == "from child"
 
 
 def test_double_setup_does_not_chain_excepthooks(tmp_path: Path) -> None:

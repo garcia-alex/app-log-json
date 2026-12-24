@@ -2,6 +2,8 @@ import datetime as dt
 import json
 import logging
 
+import pytest
+
 from app_log_json.formatter import JSONFormatter
 
 
@@ -51,6 +53,24 @@ def test_format_includes_extra_attrs() -> None:
     payload = json.loads(formatter.format(record))
 
     assert payload["x"] == "hello"
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "expected"),
+    [
+        ("level", "fake", "INFO"),
+        ("logger", "fake", "test"),
+        ("timestamp", "fake", "2026-01-01T00:00:00+00:00"),
+    ],
+)
+def test_extra_cannot_replace_standard_fields(key: str, value: str, expected: str) -> None:
+    record = _make_record(**{key: value})
+    record.created = dt.datetime(2026, 1, 1, tzinfo=dt.UTC).timestamp()
+    formatter = JSONFormatter(fmt_keys={"level": "levelname", "logger": "name"})
+
+    payload = json.loads(formatter.format(record))
+
+    assert payload[key] == expected
 
 
 def test_format_includes_exc_info() -> None:
