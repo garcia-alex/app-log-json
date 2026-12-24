@@ -40,10 +40,17 @@ release-check:
 		|| { echo "ERROR: main is not in sync with origin/main"; exit 1; }
 	@! git rev-parse -q --verify refs/tags/v$(VERSION) >/dev/null \
 		|| { echo "ERROR: tag v$(VERSION) already exists locally"; exit 1; }
-	@test -z "$$(git ls-remote --tags origin refs/tags/v$(VERSION))" \
+	@tags=$$(git ls-remote --tags origin refs/tags/v$(VERSION)) \
+		|| { echo "ERROR: could not check tags on origin"; exit 1; }; \
+		test -z "$$tags" \
 		|| { echo "ERROR: tag v$(VERSION) already exists on origin"; exit 1; }
-	@test "$$(curl -s -o /dev/null -w '%{http_code}' https://pypi.org/pypi/$(NAME)/$(VERSION)/json)" != "200" \
-		|| { echo "ERROR: $(NAME) $(VERSION) is already on PyPI and cannot be replaced"; exit 1; }
+	@status=$$(curl -sS -o /dev/null -w '%{http_code}' https://pypi.org/pypi/$(NAME)/$(VERSION)/json) \
+		|| { echo "ERROR: could not check PyPI"; exit 1; }; \
+		case "$$status" in \
+			404) ;; \
+			200) echo "ERROR: $(NAME) $(VERSION) is already on PyPI and cannot be replaced"; exit 1 ;; \
+			*) echo "ERROR: PyPI returned HTTP $$status"; exit 1 ;; \
+		esac
 	@test -n "$$UV_PUBLISH_TOKEN" \
 		|| { echo "ERROR: UV_PUBLISH_TOKEN is not set"; exit 1; }
 	@echo "Ready to release $(NAME) v$(VERSION)"

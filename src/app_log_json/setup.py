@@ -4,6 +4,7 @@ import json
 import logging
 import logging.config
 import logging.handlers
+import os
 import sys
 import threading
 from collections.abc import Callable
@@ -17,8 +18,10 @@ from app_log_json.hive import HiveDailyFileHandler
 def setup_logging(config: Path | str | dict[str, object] | None = None) -> None:
     resolved_config = _resolve_config(config)
     _ensure_file_handler_dirs(resolved_config)
-    logging.config.dictConfig(resolved_config)
-    _install_queue_listener()
+    with _listener_lock:
+        _stop_queue_listener()
+        logging.config.dictConfig(resolved_config)
+        _install_queue_listener()
     _install_excepthook()
 
 
@@ -82,6 +85,15 @@ class _RawQueueHandler(logging.handlers.QueueHandler):
     # Render args on the calling thread (base prepare() does this too, so a
     # mutable arg logs its value at call time) but keep exc_info/stack_info
     # live, which base prepare() drops to stay picklable across processes.
+    def __init__(self, queue: Queue[logging.LogRecord]) -> None:
+        super().__init__(queue)
+        self._pid = os.getpid()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if os.getpid() != self._pid:
+            raise RuntimeError("Call setup_logging() in the child process after fork")
+        super().emit(record)
+
     def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
         record = copy.copy(record)
         record.msg = record.getMessage()
@@ -93,30 +105,45 @@ _listener: logging.handlers.QueueListener | None = None
 _listener_lock = threading.Lock()
 
 
+def _stop_queue_listener() -> None:
+    global _listener
+    if _listener is not None:
+        # QueueListener.stop() is not idempotent on every supported Python version.
+        if _listener._thread is not None:
+            _listener.stop()
+        atexit.unregister(_listener.stop)
+        _listener = None
+
+
+def _after_fork() -> None:
+    global _listener, _listener_lock
+    if _listener is not None:
+        atexit.unregister(_listener.stop)
+    _listener = None
+    _listener_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork)
+
+
 def _install_queue_listener() -> None:
     global _listener
-    with _listener_lock:
-        root = logging.getLogger()
-        handlers = root.handlers
-        if len(handlers) == 1 and isinstance(handlers[0], logging.handlers.QueueHandler):
-            return
+    root = logging.getLogger()
+    handlers = root.handlers
+    if len(handlers) == 1 and isinstance(handlers[0], logging.handlers.QueueHandler):
+        return
 
-        # dictConfig() has already swapped root.handlers, so the guard above cannot
-        # see a previous run; retire its listener here or its thread outlives us.
-        if _listener is not None:
-            _listener.stop()
-            atexit.unregister(_listener.stop)
+    real_handlers = list(handlers)
+    queue: Queue[logging.LogRecord] = Queue()
+    queue_handler = _RawQueueHandler(queue)
+    root.handlers = [queue_handler]
 
-        real_handlers = list(handlers)
-        queue: Queue[logging.LogRecord] = Queue()
-        queue_handler = _RawQueueHandler(queue)
-        root.handlers = [queue_handler]
-
-        listener = logging.handlers.QueueListener(queue, *real_handlers, respect_handler_level=True)
-        queue_handler.listener = listener  # mirrors stdlib dictConfig's convention (3.12+)
-        listener.start()
-        atexit.register(listener.stop)
-        _listener = listener
+    listener = logging.handlers.QueueListener(queue, *real_handlers, respect_handler_level=True)
+    queue_handler.listener = listener  # mirrors stdlib dictConfig's convention (3.12+)
+    listener.start()
+    atexit.register(listener.stop)
+    _listener = listener
 
 
 CRASH_RECORD_ATTR = "_crash_report"

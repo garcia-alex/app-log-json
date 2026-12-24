@@ -67,6 +67,6 @@ class JSONFormatter(logging.Formatter):
         for key, val in record.__dict__.items():
             # Leading underscore marks an attribute internal to this library.
             if key not in LOG_RECORD_BUILTIN_ATTRS and not key.startswith("_"):
-                message[key] = val
+                message.setdefault(key, val)
 
         return message

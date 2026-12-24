@@ -49,6 +49,25 @@ logger = get_logger("my_app")
 logger.info("started", extra={"version": "1.2.3"})
 ```
 
+Extra fields cannot replace standard JSON fields such as `level` or
+`timestamp`; the standard field takes precedence on a collision.
+
+After a fork, call `setup_logging()` in each child before it logs. The
+parent's listener thread does not survive the fork. Logging through the
+inherited handler raises `RuntimeError` until the child configures logging.
+Applications using `multiprocessing` should also stop the child's queue
+listener before the child exits, because multiprocessing does not run normal
+`atexit` handlers:
+
+```python
+import logging
+
+logging.getLogger().handlers[0].listener.stop()
+```
+
+If you call `setup_logging()` again, pause other threads that log until it
+returns. It drains records already in the queue before replacing handlers.
+
 - `setup_logging(None)` — stderr-only, no file handler, filesystem-safe.
 - `setup_logging(build_config(...))` — stderr (text) + a Hive-partitioned
   JSON Lines file at
