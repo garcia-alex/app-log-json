@@ -1,4 +1,4 @@
-.PHONY: sync upgrade pre-commit pre-commit-all test build release-check release
+.PHONY: sync upgrade pre-commit pre-commit-all test build main-check bump release-check release
 
 NAME := $(shell grep -m1 '^name' pyproject.toml | cut -d'"' -f2)
 VERSION := $(shell grep -m1 '^version' pyproject.toml | cut -d'"' -f2)
@@ -29,8 +29,8 @@ build:
 	rm -rf dist
 	uv build
 
-# Everything `release` refuses to proceed on. Safe to run on its own.
-release-check:
+# On a clean main that matches origin/main. Both bump and release start here.
+main-check:
 	@test "$$(git branch --show-current)" = "main" \
 		|| { echo "ERROR: not on main"; exit 1; }
 	@test -z "$$(git status --porcelain)" \
@@ -38,6 +38,23 @@ release-check:
 	@git fetch --quiet origin main
 	@test "$$(git rev-parse HEAD)" = "$$(git rev-parse origin/main)" \
 		|| { echo "ERROR: main is not in sync with origin/main"; exit 1; }
+
+# Opens a PR that bumps the version in pyproject.toml and uv.lock together.
+# PART is patch, minor or major: `make bump PART=minor`.
+PART ?= patch
+bump: main-check
+	@new=$$(uv version --bump $(PART) --dry-run --short) \
+		&& git switch -c bump-$$new \
+		&& uv version --bump $(PART) --no-sync \
+		&& git commit -m "Bump version to $$new" -- pyproject.toml uv.lock \
+		&& git push --set-upstream origin bump-$$new \
+		&& gh pr create --base main --title "Bump version to $$new" \
+			--body "Bump $(NAME) from $(VERSION) to $$new. After merging, pull main and run make release."
+
+# Everything `release` refuses to proceed on. Safe to run on its own.
+release-check: main-check
+	@uv lock --check --quiet \
+		|| { echo "ERROR: uv.lock is out of date with pyproject.toml"; exit 1; }
 	@! git rev-parse -q --verify refs/tags/v$(VERSION) >/dev/null \
 		|| { echo "ERROR: tag v$(VERSION) already exists locally"; exit 1; }
 	@tags=$$(git ls-remote --tags origin refs/tags/v$(VERSION)) \
@@ -55,8 +72,7 @@ release-check:
 		|| { echo "ERROR: UV_PUBLISH_TOKEN is not set"; exit 1; }
 	@echo "Ready to release $(NAME) v$(VERSION)"
 
-# Assumes the version bump has already landed on main: pre-commit blocks
-# committing to main, so the bump goes through its own PR first.
+# Assumes the version bump has already landed on main through `make bump`.
 release: release-check test build
 	git tag -a v$(VERSION) -m "v$(VERSION)"
 	git push origin v$(VERSION)

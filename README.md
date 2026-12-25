@@ -1,20 +1,22 @@
 # app-log-json
 
-> This is a public-source project — see [CONTRIBUTING.md](CONTRIBUTING.md)
-> for the PR policy.
+Write your app's logs as JSON Lines, one file per day, without slowing
+your code down. Call `setup_logging()` once at startup, then log with the
+standard `logging` module as usual.
 
-Typed, non-blocking JSON application logging setup: a `JSONFormatter`, a
-`dictConfig`-building helper, and a `setup_logging()` that wires a
-`QueueHandler`/`QueueListener` so logging never blocks the calling thread.
+Each log call hands its record to a background thread, which does the
+formatting and writing, so a slow disk never holds up your code. The
+package is fully typed.
 
-Library code must never call `setup_logging()` on import — only an
-application's entrypoint should call it.
-
-## Quickstart
+## Installation 📦
 
 ```bash
 uv add app-log-json
 ```
+
+## Usage 🛠️
+
+Call `setup_logging()` once, in your app's entrypoint:
 
 ```python
 from app_log_json import build_config, get_logger, setup_logging
@@ -25,97 +27,104 @@ logger = get_logger("my_app")
 logger.info("started", extra={"version": "1.2.3"})
 ```
 
-## Install
+This writes one JSON object per line to
+`.local/logs/year=YYYY/month=MM/day=DD/my_app.log.jsonl`. Here is that
+record, spread across lines for reading:
 
-```bash
-uv add app-log-json
+```json
+{
+  "level": "INFO",
+  "message": "started",
+  "timestamp": "2026-12-24T19:30:45.560903+00:00",
+  "logger": "my_app",
+  "module": "main",
+  "function": "main",
+  "line": 6,
+  "thread_name": "MainThread",
+  "version": "1.2.3"
+}
 ```
 
-For local development against a sibling checkout instead of the published
-package:
+**The terminal shows only `WARNING` and above,** so this `info` call prints
+nothing there. To see it, pass `build_config("my_app", console_level="INFO")`.
 
-```bash
-uv add --editable "../app-log-json"
-```
+Fields you pass in `extra` appear in the record. They cannot replace a
+standard field such as `level` or `timestamp`: on a clash, the standard
+field wins.
 
-## Usage
+### In library code
 
-```python
-from app_log_json import build_config, get_logger, setup_logging
-
-setup_logging(build_config("my_app"))
-logger = get_logger("my_app")
-
-logger.info("started", extra={"version": "1.2.3"})
-```
-
-Extra fields cannot replace standard JSON fields such as `level` or
-`timestamp`; the standard field takes precedence on a collision.
-
-After a fork, call `setup_logging()` in each child before it logs. The
-parent's listener thread does not survive the fork. Logging through the
-inherited handler raises `RuntimeError` until the child configures logging.
-Applications using `multiprocessing` should also stop the child's queue
-listener before the child exits, because multiprocessing does not run normal
-`atexit` handlers:
+Library code must never call `setup_logging()`; only an application's
+entrypoint does. A library gets its logger the usual way, and the app's
+setup handles its records:
 
 ```python
 import logging
 
-logging.getLogger().handlers[0].listener.stop()
+logger = logging.getLogger(__name__)
 ```
 
-If you call `setup_logging()` again, pause other threads that log until it
-returns. It drains records already in the queue before replacing handlers.
+`get_logger(name)` is the same as `logging.getLogger(name)`.
 
-- `setup_logging(None)` — stderr-only, no file handler, filesystem-safe.
-- `setup_logging(build_config(...))` — stderr (text) + a Hive-partitioned
-  JSON Lines file at
-  `<log_dir>/year=YYYY/month=MM/day=DD/<app_name>.log.jsonl`, one file per
+### Choose a setup
+
+`setup_logging()` takes one of these:
+
+- `build_config("my_app")`: text to stderr, plus JSON Lines files, one per
   UTC day.
-- `setup_logging(Path("logging.json"))` — load a JSON `dictConfig` file; a
-  `"()": "app_log_json.JSONFormatter"` or
-  `"()": "app_log_json.HiveDailyFileHandler"` reference resolves because the
-  library is importable. The handler takes `base_dir` (a path string is fine),
-  `filename` and an optional `retention_days`.
+- `None`: text to stderr only, with no files. Use it where the app cannot
+  write to disk.
+- A path to a JSON `dictConfig` file, such as `Path("logging.json")`, or the
+  same config as a `dict`. Your config can name this package's classes,
+  such as `"()": "app_log_json.JSONFormatter"` or
+  `"()": "app_log_json.HiveDailyFileHandler"`. The handler takes
+  `base_dir` (a path string works), `filename` and an optional
+  `retention_days`.
 
-### Log location
+### build_config options
 
-`build_config()` picks the log directory in this order:
+| Option           | Default     | Sets                                 |
+|------------------|-------------|--------------------------------------|
+| `app_name`       | required    | File name: `<app_name>.log.jsonl`    |
+| `log_dir`        | see below   | Folder that holds the log files      |
+| `console_level`  | `"WARNING"` | Lowest level shown in the terminal   |
+| `file_level`     | `"DEBUG"`   | Lowest level written to the file     |
+| `root_level`     | `"DEBUG"`   | Lowest level any handler receives    |
+| `retention_days` | `30`        | Days of logs kept; `None` keeps all  |
+
+### Log location 📜
+
+`build_config()` picks the log folder in this order:
 
 1. The `log_dir=` argument, if given.
 2. The `LOG_DIR` environment variable, if set (`~` is expanded).
-3. `<project root>/.local/logs/`, where the project root is the nearest
-   ancestor of the current working directory containing `pyproject.toml` or
-   `.git` (falling back to the CWD itself).
+3. `<project root>/.local/logs/`. The project root is the nearest folder,
+   from the current one upwards, that holds `pyproject.toml` or `.git`.
+   With neither, it is the current folder.
 
-So an app run anywhere inside, say, `~/git/project` logs to
-`~/git/project/.local/logs/` by default. Add `.local/` to the app's
+So an app run anywhere inside `~/git/project` logs to
+`~/git/project/.local/logs/` by default. Add `.local/` to your app's
 `.gitignore`.
 
-### Retention
+### Retention ⏰
 
-Daily partitioning has no size cap, so `build_config()` sets
-`retention_days=30`: a day's partition is deleted once it is more than 30 days
-old. Pass a different number, or `retention_days=None` to keep everything.
+`build_config()` keeps 30 days of logs by default. Pass another number, or
+`retention_days=None` to keep everything:
 
 ```python
 setup_logging(build_config("my_app", retention_days=7))
 ```
 
-Pruning is driven by the partition path, not by `mtime`, so a log tree that
-was copied or rsync'd still expires by the day each record was written. It
-runs whenever the handler opens a file — the first write of a process and each
-crossing of UTC midnight — so a short cron run prunes at startup and a
-long-lived daemon prunes as it rolls over. A prune that fails never costs a
-log line.
+Pruning goes by the date in the folder path, not the file's modification
+time, so a copied log tree still expires on schedule. It runs each time
+the handler opens a file: on a process's first write and at each UTC
+midnight. A failed prune never loses a log line.
 
-Only `<app_name>.log.jsonl` is removed from an expired partition, because a
-shared `LOG_DIR` holds other apps' files (with their own retention) beside it;
-the `day=`/`month=`/`year=` directories go only once that emptied them.
-Directories that don't parse as a partition are never touched.
+Pruning deletes only `<app_name>.log.jsonl`, so other apps that share
+`LOG_DIR` keep their files. It removes a day's folder only once it is
+empty.
 
-To prune a tree without logging to it — from a cleanup job, say:
+To prune without logging, from a cleanup job for example:
 
 ```python
 from app_log_json import prune_partitions
@@ -123,54 +132,72 @@ from app_log_json import prune_partitions
 prune_partitions("/var/log/my_app", "my_app.log.jsonl", keep_days=30)
 ```
 
-### Unhandled exceptions
+### Query the logs 🔍
 
-`setup_logging()` installs a `sys.excepthook` that logs any exception which
-escapes the program as `CRITICAL` (via the `root` logger, so it goes through
-the same JSON file handler) before calling through to the previous hook.
-`KeyboardInterrupt` is left alone. This only covers exceptions that would
-otherwise crash the main thread — wrap background threads in their own
-`try`/`except` and call `logger.exception(...)` explicitly.
+The `year=`, `month=` and `day=` folders follow the Hive layout, which
+query tools read as columns. For example, with [DuckDB](https://duckdb.org):
 
-The terminal still shows exactly the traceback an unmodified Python program
-would print, and nothing extra: the crash record carries a marker that the
-console handler filters out, so the traceback isn't printed twice. A
-hand-written config that wants the same behaviour should add the filter to
-its console handler:
+```sql
+SELECT day, level, message
+FROM read_json('.local/logs/**/*.jsonl', hive_partitioning = true)
+WHERE level = 'ERROR';
+```
+
+### Unhandled exceptions 💀
+
+`setup_logging()` logs any exception that would crash your program, at
+`CRITICAL`, so it reaches the JSON file. It then calls the previous
+`sys.excepthook` as usual. It ignores `KeyboardInterrupt`.
+
+This covers only the main thread. In a background thread, catch the
+exception yourself and call `logger.exception(...)`.
+
+The terminal shows the same traceback that plain Python prints, once. A
+hand-written config gets the same behaviour by adding this filter to its
+console handler:
 
 ```json
 "filters": {"exclude_crash_reports": {"()": "app_log_json.ExcludeCrashReports"}},
 "handlers": {"stderr": {"filters": ["exclude_crash_reports"], "…": "…"}}
 ```
 
-## Development
+### Forks and threads 🧵
+
+After a fork, call `setup_logging()` in each child before it logs. The
+parent's background thread does not survive the fork, so logging in the
+child raises `RuntimeError` until you do.
+
+With `multiprocessing`, also stop the child's background thread before
+the child exits. `multiprocessing` skips the usual `atexit` handlers that
+would stop it:
+
+```python
+import logging
+
+logging.getLogger().handlers[0].listener.stop()
+```
+
+If you call `setup_logging()` a second time, pause any other threads that
+log until it returns. It writes out the records still queued before it
+replaces the handlers.
+
+## Development 🤓
 
 ```bash
+make sync             # create .venv and install the locked dependencies
 make test
 make pre-commit-all
 ```
 
-### Releasing
+To try a local checkout from another project, install it in editable
+mode:
 
 ```bash
-make release-check   # preflight guards only — safe to run any time
-make build           # rm -rf dist, then uv build
-make release         # guards, test, build, tag, push, publish, GitHub release
+uv add --editable "../app-log-json"
 ```
 
-**First**, bump `version` in `pyproject.toml` and run `uv lock`, then land it
-via its own PR — pre-commit blocks committing to `main`. The lock records the
-project's own version, so bumping `pyproject.toml` alone leaves it stale and
-every `uv run --frozen` refuses to start.
+## Contributing
 
-**Then**, with the bump on `main`, `make release` tags `v<version>`, pushes
-the tag, publishes to PyPI and cuts the GitHub release. It publishes before
-creating the release, so the release only appears once the artifact is live.
-
-`make release-check` holds the guards, and refuses to proceed unless: on
-`main`, clean tree, in sync with `origin`, the tag is free both locally and on
-origin, the version is absent from PyPI (it can never be re-uploaded), and
-`UV_PUBLISH_TOKEN` is set. Run it alone to check readiness without releasing.
-
-`make build` always clears `dist/` first, because `uv publish` uploads every
-file in that directory — a leftover artifact would otherwise ship too.
+Issues are welcome. See
+[CONTRIBUTING.md](https://github.com/garcia-alex/app-log-json/blob/main/CONTRIBUTING.md)
+for the pull-request policy.
